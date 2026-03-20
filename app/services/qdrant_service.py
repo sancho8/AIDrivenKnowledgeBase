@@ -227,6 +227,15 @@ class QdrantService:
                 with_payload=True,
             )
 
+            # If strict threshold yields no results, retry without threshold as fallback
+            if not response.points:
+                response = self.client.query_points(
+                    collection_name=self.collection_name,
+                    query=query_embedding,
+                    limit=limit,
+                    with_payload=True,
+                )
+
             # Format results
             formatted_results = []
             for match in response.points:
@@ -242,7 +251,10 @@ class QdrantService:
                     }
                 )
 
-            logger.info(f"Search returned {len(formatted_results)} results")
+            logger.info(
+                f"Search returned {len(formatted_results)} results "
+                f"(scope=all_chunks, threshold={score_threshold})"
+            )
             return formatted_results
 
         except Exception as e:

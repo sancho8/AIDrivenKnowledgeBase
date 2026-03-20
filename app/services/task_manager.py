@@ -1,11 +1,11 @@
 """Task management for async transcription jobs."""
 
+import json
 import logging
-import asyncio
+import os
 import uuid
 from typing import Dict, Any, Optional
 from datetime import datetime
-from enum import Enum
 
 from app.models import TranscriptionStatusEnum, TranscriptionResult, TextChunk
 from app.services import (
@@ -25,6 +25,7 @@ class TranscriptionTaskManager:
         youtube_service: YouTubeTranscriptionService,
         chunking_service: TextChunkingService,
         qdrant_service: QdrantService,
+        tasks_persistence_path: str = "./data/tasks.json",
     ):
         """Initialize the task manager.
 
@@ -32,13 +33,119 @@ class TranscriptionTaskManager:
             youtube_service: YouTube transcription service
             chunking_service: Text chunking service
             qdrant_service: Qdrant vector database service
+            tasks_persistence_path: Path to the JSON file used for task persistence
         """
         self.youtube_service = youtube_service
         self.chunking_service = chunking_service
         self.qdrant_service = qdrant_service
+        self.notes_agent_service = None
+        self._tasks_path = tasks_persistence_path
 
-        # In-memory task storage (in production, use database)
+        # In-memory task storage, loaded from disk on startup
         self.tasks: Dict[str, Dict[str, Any]] = {}
+        self._load_tasks()
+
+    # ------------------------------------------------------------------
+    # Persistence helpers
+    # ------------------------------------------------------------------
+
+    def _serialize_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        """Convert an in-memory task dict to a JSON-serializable form.
+
+        The full TranscriptionResult (transcript + chunks) is intentionally
+        omitted — chunks already live in Qdrant, so only the key metadata
+        fields needed to reconstruct the task UX are kept.
+        """
+        result: Optional[TranscriptionResult] = task.get("result")
+        result_meta: Optional[Dict[str, Any]] = None
+        if result is not None:
+            result_meta = {
+                "video_title": result.video_title,
+                "duration": result.duration,
+                "chunk_count": result.chunk_count,
+                "collection_name": result.collection_name,
+            }
+
+        return {
+            "task_id": task["task_id"],
+            "status": task["status"].value if isinstance(task["status"], TranscriptionStatusEnum) else task["status"],
+            "youtube_url": task["youtube_url"],
+            "language": task.get("language"),
+            "error": task.get("error"),
+            "created_at": task["created_at"].isoformat() if isinstance(task["created_at"], datetime) else task["created_at"],
+            "updated_at": task["updated_at"].isoformat() if isinstance(task["updated_at"], datetime) else task["updated_at"],
+            "progress": task.get("progress", {}),
+            "note_id": task.get("note_id"),
+            "note_error": task.get("note_error"),
+            "result_meta": result_meta,
+        }
+
+    def _deserialize_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Reconstruct an in-memory task dict from a persisted JSON object."""
+        status = TranscriptionStatusEnum(data["status"])
+
+        result_meta = data.get("result_meta")
+        result: Optional[TranscriptionResult] = None
+        if result_meta and status == TranscriptionStatusEnum.COMPLETE:
+            result = TranscriptionResult(
+                task_id=data["task_id"],
+                status=status,
+                youtube_url=data["youtube_url"],
+                video_title=result_meta.get("video_title"),
+                duration=result_meta.get("duration"),
+                chunk_count=result_meta.get("chunk_count", 0),
+                collection_name=result_meta.get("collection_name", self.qdrant_service.collection_name),
+            )
+
+        task: Dict[str, Any] = {
+            "task_id": data["task_id"],
+            "status": status,
+            "youtube_url": data["youtube_url"],
+            "language": data.get("language"),
+            "result": result,
+            "error": data.get("error"),
+            "created_at": datetime.fromisoformat(data["created_at"]) if isinstance(data["created_at"], str) else data["created_at"],
+            "updated_at": datetime.fromisoformat(data["updated_at"]) if isinstance(data["updated_at"], str) else data["updated_at"],
+            "progress": data.get("progress", {}),
+        }
+        if data.get("note_id"):
+            task["note_id"] = data["note_id"]
+        if data.get("note_error"):
+            task["note_error"] = data["note_error"]
+        return task
+
+    def _load_tasks(self):
+        """Load persisted tasks from disk. Silently skips if file is absent or corrupt."""
+        if not os.path.exists(self._tasks_path):
+            return
+        try:
+            with open(self._tasks_path, "r", encoding="utf-8") as fh:
+                raw: Dict[str, Any] = json.load(fh)
+            for task_id, data in raw.items():
+                try:
+                    self.tasks[task_id] = self._deserialize_task(data)
+                except Exception as exc:
+                    logger.warning(f"Skipping corrupted task entry '{task_id}': {exc}")
+            logger.info(f"Loaded {len(self.tasks)} task(s) from {self._tasks_path}")
+        except Exception as exc:
+            logger.warning(f"Could not load task persistence file '{self._tasks_path}': {exc}")
+
+    def _save_tasks(self):
+        """Persist all current tasks to disk as JSON."""
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self._tasks_path)), exist_ok=True)
+            serialized = {tid: self._serialize_task(t) for tid, t in self.tasks.items()}
+            # Write atomically via a temp file to avoid partial writes on crash
+            tmp_path = self._tasks_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(serialized, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, self._tasks_path)
+        except Exception as exc:
+            logger.error(f"Failed to persist tasks to '{self._tasks_path}': {exc}")
+
+    def set_notes_agent_service(self, notes_agent_service: Any):
+        """Attach notes agent orchestrator for post-transcription note generation."""
+        self.notes_agent_service = notes_agent_service
 
     def create_task(self, youtube_url: str, language: Optional[str] = None) -> str:
         """Create a new transcription task.
@@ -65,6 +172,7 @@ class TranscriptionTaskManager:
         }
 
         logger.info(f"Created task: {task_id}")
+        self._save_tasks()
         return task_id
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
@@ -93,6 +201,7 @@ class TranscriptionTaskManager:
             self.tasks[task_id]["updated_at"] = datetime.utcnow()
             if progress:
                 self.tasks[task_id]["progress"].update(progress)
+            self._save_tasks()
 
     def set_task_error(self, task_id: str, error: str):
         """Set task error.
@@ -105,6 +214,7 @@ class TranscriptionTaskManager:
             self.tasks[task_id]["error"] = error
             self.tasks[task_id]["status"] = TranscriptionStatusEnum.FAILED
             self.tasks[task_id]["updated_at"] = datetime.utcnow()
+            self._save_tasks()
 
     def process_task(self, task_id: str) -> bool:
         """Process a transcription task (synchronous wrapper for async processing).
@@ -191,6 +301,23 @@ class TranscriptionTaskManager:
 
             # Store result
             self.tasks[task_id]["result"] = transcription_result
+
+            # Auto-run notes generation if orchestrator is available (idempotent on reruns)
+            if self.notes_agent_service is not None:
+                self.update_task_status(
+                    task_id,
+                    TranscriptionStatusEnum.STORING,
+                    {"stage": "generating_notes", "percentage": 95},
+                )
+                try:
+                    generated_note = self.notes_agent_service.generate_note_for_task(task_id)
+                    self.tasks[task_id]["note_id"] = generated_note.note_id
+                except Exception as note_error:
+                    logger.error(f"Notes generation failed for task {task_id}: {str(note_error)}")
+                    self.tasks[task_id]["note_error"] = str(note_error)
+                # Persist note_id / note_error immediately
+                self._save_tasks()
+
             self.update_task_status(
                 task_id,
                 TranscriptionStatusEnum.COMPLETE,

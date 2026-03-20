@@ -13,6 +13,8 @@ from app.models import (
     TranscriptionStatusResponse,
     HealthCheck,
     TranscriptionStatusEnum,
+    NoteGenerationResponse,
+    NotesListResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -23,13 +25,15 @@ router = APIRouter(prefix="/api/v1")
 # Global references (will be set by main app)
 task_manager = None
 qdrant_service = None
+notes_agent_service = None
 
 
-def set_dependencies(tm, qs):
+def set_dependencies(tm, qs, nas=None):
     """Set global dependencies. Called by main app."""
-    global task_manager, qdrant_service
+    global task_manager, qdrant_service, notes_agent_service
     task_manager = tm
     qdrant_service = qs
+    notes_agent_service = nas
 
 
 @router.get(
@@ -254,7 +258,7 @@ async def get_transcription_result(task_id: str):
     summary="Semantic Search Knowledge Base",
 )
 async def search_knowledge_base(
-    query: str = Query(..., description="Natural language search query", example="machine learning"),
+    query: str = Query(..., description="Natural language search query", examples={"default": {"value": "machine learning"}}),
     limit: int = Query(5, ge=1, le=50, description="Maximum number of results to return"),
     score_threshold: float = Query(0.5, ge=0, le=1, description="Minimum similarity score (0-1)"),
 ):
@@ -448,4 +452,114 @@ async def list_tasks(
 
     except Exception as e:
         logger.error(f"Failed to list tasks: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.post(
+    "/notes/generate/{task_id}",
+    response_model=NoteGenerationResponse,
+    tags=["Notes Agents"],
+    summary="Generate summary note from transcription",
+)
+async def generate_note_for_task(task_id: str):
+    """Run summary + tagging agents and store resulting note in notes collection."""
+    try:
+        if not notes_agent_service:
+            raise HTTPException(status_code=503, detail="Notes agents are not initialized")
+
+        note = notes_agent_service.generate_note_for_task(task_id=task_id)
+        return {
+            "task_id": task_id,
+            "note": note,
+            "notes_collection": notes_agent_service.notes_collection_name,
+        }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to generate note: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.post(
+    "/notes/generate-from-chunks/{task_id}",
+    response_model=NoteGenerationResponse,
+    tags=["Notes Agents"],
+    summary="Generate note from existing knowledge_base chunks",
+)
+async def generate_note_from_existing_chunks(
+    task_id: str,
+    title: Optional[str] = Query(None, description="Optional title override for the generated note"),
+):
+    """Run notes agents using chunks already stored in knowledge_base for a task_id."""
+    try:
+        if not notes_agent_service:
+            raise HTTPException(status_code=503, detail="Notes agents are not initialized")
+
+        note = notes_agent_service.generate_note_from_existing_chunks(task_id=task_id, title=title)
+        return {
+            "task_id": task_id,
+            "note": note,
+            "notes_collection": notes_agent_service.notes_collection_name,
+        }
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to generate note from chunks: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/notes",
+    response_model=NotesListResponse,
+    tags=["Notes Agents"],
+    summary="List generated notes",
+)
+async def list_generated_notes(
+    limit: int = Query(20, ge=1, le=200, description="Maximum notes to return"),
+):
+    """List note payloads from the notes collection."""
+    try:
+        if not notes_agent_service:
+            raise HTTPException(status_code=503, detail="Notes agents are not initialized")
+
+        notes = notes_agent_service.list_notes(limit=limit)
+        return {
+            "count": len(notes),
+            "notes": notes,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to list notes: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/notes/search",
+    response_model=NotesListResponse,
+    tags=["Notes Agents"],
+    summary="Semantic search over generated notes",
+)
+async def search_generated_notes(
+    query: str = Query(..., description="Search query for generated notes"),
+    limit: int = Query(5, ge=1, le=50, description="Maximum notes to return"),
+):
+    """Semantic search over notes collection (for future chat context retrieval)."""
+    try:
+        if not notes_agent_service:
+            raise HTTPException(status_code=503, detail="Notes agents are not initialized")
+
+        notes = notes_agent_service.search_notes(query=query, limit=limit)
+        return {
+            "count": len(notes),
+            "notes": notes,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to search notes: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")

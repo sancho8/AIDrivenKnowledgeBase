@@ -33,15 +33,24 @@ class Settings(BaseSettings):
     QDRANT_USE_MEMORY: bool = False  # Set to True for in-memory storage (for testing)
     QDRANT_COLLECTION_NAME: str = "knowledge_base"
     QDRANT_VECTOR_SIZE: int = 384  # Vector size from sentence-transformers model
+    QDRANT_NOTES_COLLECTION_NAME: str = "knowledge_notes"
 
     # Embedding Configuration
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"  # Lightweight model from sentence-transformers
     EMBEDDING_BATCH_SIZE: int = 32
 
+    # Notes Agents Configuration
+    NOTES_MAX_KEY_IDEAS: int = 10
+    NOTES_MAX_CHECKLIST_ITEMS: int = 10
+    NOTES_MAX_TAGS: int = 5
+    NOTES_RELATED_LIMIT: int = 5
+    NOTES_MAIN_CHUNKS_LIMIT: int = 15
+
     # File Storage
     UPLOAD_DIR: str = "./data/uploads"
     TRANSCRIPTS_DIR: str = "./data/transcripts"
     TEMP_DIR: str = "./data/temp"
+    TASKS_PERSISTENCE_PATH: str = "./data/tasks.json"
 
     # YouTube Configuration
     YT_DLP_AUDIO_FORMAT: str = "m4a"

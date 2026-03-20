@@ -9,6 +9,9 @@ from .schemas import (
     ChunkStatusEnum,
     HealthCheck,
     ErrorResponse,
+    NoteRecord,
+    NoteGenerationResponse,
+    NotesListResponse,
 )
 
 __all__ = [
@@ -20,4 +23,7 @@ __all__ = [
     "ChunkStatusEnum",
     "HealthCheck",
     "ErrorResponse",
+    "NoteRecord",
+    "NoteGenerationResponse",
+    "NotesListResponse",
 ]

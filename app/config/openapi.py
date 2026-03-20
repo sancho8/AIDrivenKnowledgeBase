@@ -45,6 +45,10 @@ def configure_openapi(app: FastAPI, version: str) -> None:
                     "name": "Collections",
                     "description": "Vector collection information",
                 },
+                {
+                    "name": "Notes Agents",
+                    "description": "LangChain-orchestrated summary and tagging agents",
+                },
             ],
         )
 

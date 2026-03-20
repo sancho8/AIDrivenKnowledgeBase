@@ -1,5 +1,6 @@
 """Main FastAPI application."""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -13,6 +14,7 @@ from app.services import (
     YouTubeTranscriptionService,
     TextChunkingService,
     QdrantService,
+    NotesAgentOrchestrator,
 )
 from app.services.task_manager import TranscriptionTaskManager
 
@@ -28,12 +30,45 @@ youtube_service: YouTubeTranscriptionService = None
 chunking_service: TextChunkingService = None
 qdrant_service: QdrantService = None
 task_manager: TranscriptionTaskManager = None
+notes_agent_service: NotesAgentOrchestrator = None
+
+
+def _run_notes_audit(tm: TranscriptionTaskManager) -> None:
+    """Log completed tasks that are missing generated notes.
+
+    Runs once at startup after all services are ready so operators can
+    see at a glance which videos still need notes processing.
+    """
+    from app.models import TranscriptionStatusEnum  # local import to avoid cycles
+
+    missing = [
+        task
+        for task in tm.tasks.values()
+        if task.get("status") == TranscriptionStatusEnum.COMPLETE
+        and not task.get("note_id")
+    ]
+
+    if not missing:
+        logger.info("[NotesAudit] All completed tasks have generated notes.")
+        return
+
+    logger.warning(
+        f"[NotesAudit] {len(missing)} completed task(s) are missing notes:"
+    )
+    for task in missing:
+        result = task.get("result")
+        video_title = result.video_title if result else None
+        title_display = f'"{video_title}"' if video_title else "(title unknown)"
+        logger.warning(
+            f"[NotesAudit]   task_id={task['task_id']}  video={title_display}"
+            f"  url={task.get('youtube_url', '')}"
+        )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
-    global youtube_service, chunking_service, qdrant_service, task_manager
+    global youtube_service, chunking_service, qdrant_service, task_manager, notes_agent_service
 
     # Startup
     logger.info("Starting AI Knowledge Base Pipeline")
@@ -71,13 +106,25 @@ async def lifespan(app: FastAPI):
             youtube_service=youtube_service,
             chunking_service=chunking_service,
             qdrant_service=qdrant_service,
+            tasks_persistence_path=settings.TASKS_PERSISTENCE_PATH,
         )
 
+        logger.info("Initializing Notes Agent Orchestrator...")
+        notes_agent_service = NotesAgentOrchestrator(
+            task_manager=task_manager,
+            qdrant_service=qdrant_service,
+            notes_collection_name=settings.QDRANT_NOTES_COLLECTION_NAME,
+        )
+        task_manager.set_notes_agent_service(notes_agent_service)
+
         # Set API dependencies
-        set_dependencies(task_manager, qdrant_service)
+        set_dependencies(task_manager, qdrant_service, notes_agent_service)
 
         logger.info("All services initialized successfully")
         logger.info(f"Server starting at {settings.HOST}:{settings.PORT}")
+
+        # Run notes audit: log any completed tasks that are missing generated notes
+        asyncio.get_event_loop().call_soon(_run_notes_audit, task_manager)
 
     except Exception as e:
         logger.error(f"Failed to initialize services: {str(e)}")

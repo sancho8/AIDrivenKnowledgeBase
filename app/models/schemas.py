@@ -88,3 +88,34 @@ class ErrorResponse(BaseModel):
     error: str = Field(..., description="Error message")
     detail: Optional[str] = Field(None, description="Detailed error information")
     task_id: Optional[str] = Field(None, description="Task ID if applicable")
+
+
+class NoteRecord(BaseModel):
+    """Generated note record stored in notes collection."""
+
+    note_id: str
+    task_id: str
+    title: Optional[str] = None
+    summary: str
+    key_ideas: List[str] = Field(default_factory=list)
+    checklist: List[str] = Field(default_factory=list)
+    tags: List[str] = Field(default_factory=list)
+    related_note_ids: List[str] = Field(default_factory=list)
+    source_chunk_ids: List[str] = Field(default_factory=list)
+    content: str
+    created_at: datetime
+
+
+class NoteGenerationResponse(BaseModel):
+    """Response for note generation endpoint."""
+
+    task_id: str
+    note: NoteRecord
+    notes_collection: str
+
+
+class NotesListResponse(BaseModel):
+    """Response for listing stored notes."""
+
+    count: int
+    notes: List[NoteRecord] = Field(default_factory=list)
