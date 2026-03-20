@@ -1,0 +1,451 @@
+"""API endpoints for transcription and retrieval."""
+
+import logging
+from typing import Optional
+from datetime import datetime
+
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
+from pydantic import ValidationError
+
+from app.models import (
+    YouTubeTranscriptionRequest,
+    TranscriptionResult,
+    TranscriptionStatusResponse,
+    HealthCheck,
+    TranscriptionStatusEnum,
+)
+
+logger = logging.getLogger(__name__)
+
+# These will be injected by the main app
+router = APIRouter(prefix="/api/v1")
+
+# Global references (will be set by main app)
+task_manager = None
+qdrant_service = None
+
+
+def set_dependencies(tm, qs):
+    """Set global dependencies. Called by main app."""
+    global task_manager, qdrant_service
+    task_manager = tm
+    qdrant_service = qs
+
+
+@router.get(
+    "/health",
+    response_model=HealthCheck,
+    tags=["Health & Status"],
+    summary="Check API Health",
+    responses={
+        200: {
+            "description": "API is healthy",
+            "content": {
+                "application/json": {
+                    "example": {
+                        "status": "healthy",
+                        "version": "0.1.0",
+                        "qdrant_connection": True,
+                        "timestamp": "2026-03-20T02:09:00Z",
+                    }
+                }
+            },
+        }
+    },
+)
+async def health_check():
+    """
+    Check the health status of the API and its dependencies.
+    
+    Returns the operational status of:
+    - API service itself
+    - Vector database (Qdrant) connectivity
+    - Current version information
+    """
+    try:
+        qdrant_healthy = qdrant_service.health_check()
+
+        return HealthCheck(
+            status="healthy" if qdrant_healthy else "degraded",
+            version="0.1.0",
+            qdrant_connection=qdrant_healthy,
+            timestamp=datetime.utcnow(),
+        )
+    except Exception as e:
+        logger.error(f"Health check failed: {str(e)}")
+        return HealthCheck(
+            status="unhealthy",
+            version="0.1.0",
+            qdrant_connection=False,
+            timestamp=datetime.utcnow(),
+        )
+
+
+@router.post(
+    "/transcribe",
+    response_model=dict,
+    tags=["Transcription"],
+    summary="Start YouTube Video Transcription",
+    status_code=202,
+)
+async def transcribe_video(
+    request: YouTubeTranscriptionRequest,
+    background_tasks: BackgroundTasks,
+):
+    """
+    Initiate transcription of a YouTube video.
+    
+    This endpoint:
+    1. Creates a new transcription task
+    2. Queues it for background processing
+    3. Returns a task ID for progress tracking
+    
+    The transcription process includes:
+    - Download video audio from YouTube
+    - Transcribe audio to text using Whisper
+    - Intelligently chunk the transcript
+    - Generate embeddings for each chunk
+    - Store chunks in the vector database (Qdrant)
+    
+    **Note**: This is an asynchronous operation. Use the returned `task_id`
+    to check progress via the `/transcribe/{task_id}` endpoint.
+    
+    **Example**:
+    ```
+    POST /api/v1/transcribe
+    {
+        "youtube_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "language": "en"
+    }
+    ```
+    """
+    try:
+        # Create task
+        task_id = task_manager.create_task(
+            youtube_url=str(request.youtube_url),
+            language=request.language,
+        )
+
+        # Add background task for processing
+        background_tasks.add_task(task_manager.process_task, task_id)
+
+        return {
+            "task_id": task_id,
+            "status": "queued",
+            "message": "Transcription task created. Use task_id to check progress.",
+        }
+
+    except ValidationError as e:
+        logger.error(f"Validation error: {str(e)}")
+        raise HTTPException(status_code=400, detail=f"Invalid request: {str(e)}")
+    except Exception as e:
+        logger.error(f"Failed to create transcription task: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/transcribe/{task_id}",
+    response_model=TranscriptionStatusResponse,
+    tags=["Transcription"],
+    summary="Get Transcription Status",
+)
+async def get_transcription_status(task_id: str):
+    """
+    Get the current status and progress of a transcription task.
+    
+    Returns:
+    - **task_id**: The unique identifier of the task
+    - **status**: Current status (queued, downloading, transcribing, chunking, storing, complete, failed)
+    - **progress**: Progress details including stage and percentage completion
+    - **result**: The full result (only available when status is 'complete')
+    
+    Possible status values:
+    - `queued`: Task waiting to start
+    - `downloading`: Video is being downloaded
+    - `transcribing`: Audio is being transcribed
+    - `chunking`: Text is being split into chunks
+    - `storing`: Chunks are being stored in Qdrant
+    - `complete`: Task finished successfully
+    - `failed`: Task encountered an error
+    """
+    try:
+        task = task_manager.get_task(task_id)
+
+        if not task:
+            raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+
+        result = None
+        if task["result"]:
+            result = task["result"]
+
+        return TranscriptionStatusResponse(
+            task_id=task_id,
+            status=task["status"],
+            progress=task.get("progress"),
+            result=result,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to get transcription status: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/transcribe/{task_id}/result",
+    response_model=TranscriptionResult,
+    tags=["Transcription"],
+    summary="Get Transcription Result",
+)
+async def get_transcription_result(task_id: str):
+    """
+    Retrieve the detailed result of a completed transcription task.
+    
+    Only call this endpoint after the task status is 'complete'.
+    
+    Returns:
+    - **task_id**: Task identifier
+    - **status**: Will be 'complete' for successful tasks
+    - **youtube_url**: Original YouTube URL processed
+    - **video_title**: Title of the video
+    - **duration**: Duration of video in seconds
+    - **full_transcript**: Complete transcribed text
+    - **chunks**: List of text chunks with metadata
+    - **chunk_count**: Total number of chunks created
+    - **collection_name**: Qdrant collection where chunks are stored
+    
+    Each chunk includes:
+    - `content`: The text of the chunk
+    - `start_time`/`end_time`: Timestamps from the video (if available)
+    - `vector_id`: ID in the vector database
+    """
+    try:
+        result = task_manager.get_task_result(task_id)
+
+        if not result:
+            task = task_manager.get_task(task_id)
+            if not task:
+                raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+
+            if task["status"] != TranscriptionStatusEnum.COMPLETE:
+                raise HTTPException(
+                    status_code=202,
+                    detail=f"Task not completed yet. Status: {task['status']}",
+                )
+            else:
+                raise HTTPException(
+                    status_code=404, detail="Result not found for completed task"
+                )
+
+        return result
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to get transcription result: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/search",
+    response_model=dict,
+    tags=["Search"],
+    summary="Semantic Search Knowledge Base",
+)
+async def search_knowledge_base(
+    query: str = Query(..., description="Natural language search query", example="machine learning"),
+    limit: int = Query(5, ge=1, le=50, description="Maximum number of results to return"),
+    score_threshold: float = Query(0.5, ge=0, le=1, description="Minimum similarity score (0-1)"),
+):
+    """
+    Perform semantic search across the knowledge base.
+    
+    This endpoint uses:
+    - **Semantic embeddings** to find conceptually similar chunks
+    - **Vector similarity** rather than keyword matching
+    - **Cosine distance** for measuring similarity
+    
+    Parameters:
+    - **query**: Your natural language search question or topic
+    - **limit**: How many results to return (1-50)
+    - **score_threshold**: Minimum similarity score (0.0-1.0)
+      - Lower values: More results, potentially less relevant
+      - Higher values: Fewer results, but highly relevant
+      - Recommended: 0.5-0.7 for most use cases
+    
+    Returns relevant chunks with:
+    - **score**: Similarity score (0-1, higher is better)
+    - **content**: The text of the chunk
+    - **task_id**: Which video this chunk came from
+    - **start_time/end_time**: Video timestamps if available
+    
+    **Example**: 
+    ```
+    GET /api/v1/search?query=artificial+intelligence&limit=5&score_threshold=0.6
+    ```
+    """
+    try:
+        results = qdrant_service.search(
+            query=query,
+            limit=limit,
+            score_threshold=score_threshold,
+        )
+
+        return {
+            "query": query,
+            "result_count": len(results),
+            "results": results,
+        }
+
+    except Exception as e:
+        logger.error(f"Search failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
+
+
+@router.get(
+    "/chunks",
+    response_model=dict,
+    tags=["Collections"],
+    summary="Browse Stored Chunks",
+)
+async def list_chunks(
+    task_id: Optional[str] = Query(None, description="Filter chunks by transcription task ID"),
+    limit: int = Query(20, ge=1, le=200, description="Maximum number of chunks to return"),
+):
+    """
+    Browse raw text chunks stored in the vector database.
+
+    Use `task_id` to see all chunks from a specific video transcription,
+    or omit it to return the most recently stored chunks across all tasks.
+    """
+    try:
+        if task_id:
+            chunks = qdrant_service.get_by_task_id(task_id=task_id, limit=limit)
+        else:
+            chunks = qdrant_service.get_recent_chunks(limit=limit)
+
+        return {
+            "task_id": task_id,
+            "count": len(chunks),
+            "chunks": chunks,
+        }
+    except Exception as e:
+        logger.error(f"Failed to list chunks: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/collection/info",
+    response_model=dict,
+    tags=["Collections"],
+    summary="Get Collection Information",
+)
+async def get_collection_info(
+    include_chunks: bool = Query(True, description="Include recent processed chunks in response"),
+    chunk_limit: int = Query(20, ge=1, le=200, description="Max chunks returned when include_chunks=true"),
+):
+    """
+    Retrieve metadata about the vector database collection.
+    
+    Returns statistics including:
+    - **name**: Collection name
+    - **points_count**: Number of text chunks stored
+    - **vectors_count**: Number of vectors (embeddings)
+    - **index_size**: Size of the index on disk
+    - **config**: Collection configuration details
+    
+    Useful for:
+    - Monitoring collection growth
+    - Understanding storage usage
+    - Verifying successful imports
+    - Quick inspection of recently processed chunks
+    """
+    try:
+        info = qdrant_service.get_collection_info()
+
+        if not info:
+            raise HTTPException(status_code=503, detail="Collection information unavailable")
+
+        if include_chunks:
+            chunks = qdrant_service.get_recent_chunks(limit=chunk_limit)
+            info["chunks_count"] = len(chunks)
+            info["chunks"] = chunks
+
+        return info
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to get collection info: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.get(
+    "/tasks",
+    response_model=dict,
+    tags=["Transcription"],
+    summary="List Transcription Tasks",
+)
+async def list_tasks(
+    status: Optional[str] = Query(None, description="Filter by status (e.g., 'complete', 'failed')"),
+    limit: int = Query(10, ge=1, le=100, description="Maximum number of tasks to return"),
+):
+    """
+    List recent transcription tasks.
+    
+    Returns a paginated list of transcription tasks with their current status.
+    
+    Parameters:
+    - **status**: Optional filter by task status
+      - `queued`: Waiting to start
+      - `downloading`: Downloading video
+      - `transcribing`: Transcribing audio
+      - `chunking`: Processing chunks
+      - `storing`: Storing in database
+      - `complete`: Successfully finished
+      - `failed`: Task encountered an error
+    - **limit**: Maximum tasks to return (1-100)
+    
+    Response includes:
+    - **total**: Total number of tasks in system
+    - **returned**: Number of tasks in this response
+    - **tasks**: List of task summaries
+    
+    Tasks are sorted by creation date (newest first).
+    """
+    try:
+        tasks = list(task_manager.tasks.values())
+
+        # Filter by status if provided
+        if status:
+            tasks = [t for t in tasks if str(t["status"]) == status]
+
+        # Sort by creation time, most recent first
+        tasks.sort(key=lambda x: x["created_at"], reverse=True)
+
+        # Limit results
+        tasks = tasks[:limit]
+
+        # Format response
+        formatted_tasks = []
+        for task in tasks:
+            formatted_tasks.append(
+                {
+                    "task_id": task["task_id"],
+                    "status": task["status"],
+                    "youtube_url": task["youtube_url"],
+                    "created_at": task["created_at"],
+                    "updated_at": task["updated_at"],
+                }
+            )
+
+        return {
+            "total": len(task_manager.tasks),
+            "returned": len(formatted_tasks),
+            "tasks": formatted_tasks,
+        }
+
+    except Exception as e:
+        logger.error(f"Failed to list tasks: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")

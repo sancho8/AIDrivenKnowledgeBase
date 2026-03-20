@@ -1,0 +1,90 @@
+"""Data models and schemas for the API."""
+
+from pydantic import BaseModel, Field, HttpUrl
+from typing import List, Optional, Dict, Any
+from datetime import datetime
+from enum import Enum
+
+
+class ChunkStatusEnum(str, Enum):
+    """Status of chunk processing."""
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETE = "complete"
+    FAILED = "failed"
+
+
+class TranscriptionStatusEnum(str, Enum):
+    """Status of transcription task."""
+    QUEUED = "queued"
+    DOWNLOADING = "downloading"
+    TRANSCRIBING = "transcribing"
+    CHUNKING = "chunking"
+    STORING = "storing"
+    COMPLETE = "complete"
+    FAILED = "failed"
+
+
+# Request Models
+class YouTubeTranscriptionRequest(BaseModel):
+    """Request to transcribe a YouTube video."""
+    youtube_url: HttpUrl = Field(..., description="YouTube video URL")
+    language: Optional[str] = Field(None, description="Language code (e.g., 'en', 'es')")
+    
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "youtube_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "language": "en"
+            }
+        }
+
+
+# Response Models
+class TextChunk(BaseModel):
+    """A chunk of text with metadata."""
+    chunk_id: str = Field(..., description="Unique identifier for the chunk")
+    content: str = Field(..., description="The text content of the chunk")
+    start_time: Optional[float] = Field(None, description="Start time in seconds (if from video)")
+    end_time: Optional[float] = Field(None, description="End time in seconds (if from video)")
+    chunk_index: int = Field(..., description="Sequential index of the chunk")
+    vector_id: Optional[str] = Field(None, description="Qdrant vector ID")
+
+
+class TranscriptionResult(BaseModel):
+    """Result of transcription and chunking."""
+    task_id: str = Field(..., description="Unique identifier for this task")
+    status: TranscriptionStatusEnum = Field(..., description="Current status of the task")
+    youtube_url: str = Field(..., description="Original YouTube URL")
+    video_title: Optional[str] = Field(None, description="Title of the video")
+    duration: Optional[int] = Field(None, description="Duration in seconds")
+    full_transcript: Optional[str] = Field(None, description="Complete transcribed text")
+    chunks: List[TextChunk] = Field(default_factory=list, description="Text chunks")
+    chunk_count: int = Field(default=0, description="Total number of chunks")
+    collection_name: str = Field(..., description="Qdrant collection name")
+    created_at: datetime = Field(default_factory=datetime.utcnow, description="Creation timestamp")
+    updated_at: datetime = Field(default_factory=datetime.utcnow, description="Last update timestamp")
+    error_message: Optional[str] = Field(None, description="Error message if task failed")
+
+
+class TranscriptionStatusResponse(BaseModel):
+    """Status check response for a transcription task."""
+    task_id: str
+    status: TranscriptionStatusEnum
+    progress: Optional[Dict[str, Any]] = Field(None, description="Progress details")
+    result: Optional[TranscriptionResult] = None
+
+
+class HealthCheck(BaseModel):
+    """Health check response."""
+    status: str = Field(..., description="Status of the application")
+    version: str = Field(..., description="API version")
+    qdrant_connection: bool = Field(..., description="Qdrant database connection status")
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ErrorResponse(BaseModel):
+    """Standard error response."""
+    error: str = Field(..., description="Error message")
+    detail: Optional[str] = Field(None, description="Detailed error information")
+    task_id: Optional[str] = Field(None, description="Task ID if applicable")
