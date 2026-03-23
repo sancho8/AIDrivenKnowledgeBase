@@ -1,0 +1,55 @@
+flowchart LR
+    U[User]
+
+    subgraph API[FastAPI API]
+        TAPI[POST /api/v1/transcribe - Task creation]
+        NAPI[GET /api/v1/notes - Fetch notes data]
+        CAPI[POST /api/v1/chat - Ask questions]
+    end
+
+    subgraph Pipeline[Transcription + Notes Pipeline]
+        TM[TranscriptionTaskManager - Task state + persistence]
+        YT[YouTubeTranscriptionService - Download + Whisper transcription]
+        CH[TextChunkingService - Chunk transcript]
+
+        subgraph Agents[Notes Agent Orchestrator]
+            A1[main_ideas_filter_agent]
+            A2[summary_agent]
+            A3[tagging_agent]
+            A4[store_note_agent]
+        end
+    end
+
+    subgraph Storage[Knowledge Storage]
+        KB[(Qdrant: knowledge_base - Transcript chunks + vectors)]
+        KN[(Qdrant: knowledge_notes - Generated notes + vectors)]
+        TP[(data/tasks.json - Tasks execution log)]
+    end
+
+    subgraph ChatPath[Chat / RAG Path]
+        CS[ChatService - Retrieve context + compose prompt]
+        LLM[Ollama LLM - llama3.2:3b]
+        ANS[Grounded answer - with source references]
+    end
+
+    U --> TAPI
+    U --> NAPI
+    U --> CAPI
+
+    TAPI --> TM
+    TM --> TP
+    TM --> YT --> CH --> KB
+
+    CH -->|trigger notes generation after chunk storage| A1
+    KB -->|agents read stored chunks by task_id| A1
+    A1 --> A2 --> A3 --> A4 --> KN
+    A1 --> LLM
+    A2 --> LLM
+    A3 --> LLM
+
+    NAPI --> KN
+
+    CAPI --> CS
+    CS --> KN
+    CS --> LLM
+    LLM --> ANS
