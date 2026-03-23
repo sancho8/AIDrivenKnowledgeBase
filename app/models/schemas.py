@@ -152,3 +152,12 @@ class ChatResponse(BaseModel):
     )
     context_count: int = Field(..., description="Number of notes used as context")
     created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class LinkRebuildResponse(BaseModel):
+    """Response from the rebuild links endpoint."""
+
+    status: str = Field(..., description="Status of the rebuild operation (e.g., 'completed', 'in-progress')")
+    total_notes: int = Field(..., description="Total number of notes processed")
+    links_created: int = Field(..., description="Total number of bidirectional links created")
+    errors: int = Field(..., description="Number of errors encountered during rebuild")

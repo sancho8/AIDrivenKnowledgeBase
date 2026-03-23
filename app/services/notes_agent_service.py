@@ -17,6 +17,7 @@ from app.config.settings import settings
 from app.models import NoteRecord
 from app.services.qdrant_service import QdrantService
 from app.services.task_manager import TranscriptionTaskManager
+from app.services.link_manager_service import LinkManagerService
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +30,12 @@ class NotesAgentOrchestrator:
         task_manager: TranscriptionTaskManager,
         qdrant_service: QdrantService,
         notes_collection_name: str,
+        link_manager_service: Optional['LinkManagerService'] = None,
     ):
         self.task_manager = task_manager
         self.qdrant_service = qdrant_service
         self.notes_collection_name = notes_collection_name
+        self.link_manager = link_manager_service
 
         self._ensure_notes_collection_exists()
 
@@ -551,54 +554,24 @@ class NotesAgentOrchestrator:
             ],
         )
 
-        # Patch existing related notes so they also reference this new note (bidirectional links)
-        self._add_backlinks(
-            new_note_id=note["note_id"],
-            related_note_ids=note.get("related_note_ids", []),
-        )
-
-        logger.info(
-            f"[notes_agent.store] complete task_id={task_id} video={video} note_id={note.get('note_id', '')}"
-        )
-
-        return note
-
-    def _add_backlinks(self, new_note_id: str, related_note_ids: List[str]) -> None:
-        """Patch each related note so it also references the newly stored note (bidirectional links)."""
-        if not related_note_ids:
-            return
-        for target_id in related_note_ids:
+        # Immediately trigger link manager to find and build bidirectional links
+        if self.link_manager:
             try:
-                points, _ = self.qdrant_service.client.scroll(
-                    collection_name=self.notes_collection_name,
-                    limit=1,
-                    with_payload=True,
-                    scroll_filter=models.Filter(
-                        must=[
-                            models.FieldCondition(
-                                key="note_id",
-                                match=models.MatchValue(value=target_id),
-                            )
-                        ]
-                    ),
-                )
-                if not points:
-                    continue
-                existing = points[0].payload or {}
-                existing_related: List[str] = existing.get("related_note_ids") or []
-                if new_note_id in existing_related:
-                    continue  # already linked — nothing to do
-                updated_related = (existing_related + [new_note_id])[: settings.NOTES_RELATED_LIMIT]
-                self.qdrant_service.client.set_payload(
-                    collection_name=self.notes_collection_name,
-                    payload={"related_note_ids": updated_related},
-                    points=[target_id],
-                )
+                link_result = self.link_manager.find_and_link_note(note["note_id"])
                 logger.info(
-                    f"[notes_agent.store] back-linked note_id={target_id} -> new_note_id={new_note_id}"
+                    f"[notes_agent.store] linking complete task_id={task_id} video={video} "
+                    f"note_id={note.get('note_id', '')} links_found={link_result.get('links_found', 0)}"
                 )
             except Exception as exc:
-                logger.warning(f"[notes_agent.store] failed to back-link note_id={target_id}: {exc}")
+                logger.warning(
+                    f"[notes_agent.store] failed to link note_id={note.get('note_id', '')}: {exc}"
+                )
+        else:
+            logger.info(
+                f"[notes_agent.store] complete task_id={task_id} video={video} note_id={note.get('note_id', '')}"
+            )
+
+        return note
 
     def _extract_key_ideas(self, sentences: List[str]) -> List[str]:
         if not sentences:

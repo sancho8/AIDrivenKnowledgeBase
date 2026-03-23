@@ -17,6 +17,7 @@ from app.models import (
     NotesListResponse,
     ChatRequest,
     ChatResponse,
+    LinkRebuildResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,15 +30,17 @@ task_manager = None
 qdrant_service = None
 notes_agent_service = None
 chat_service = None
+link_manager_service = None
 
 
-def set_dependencies(tm, qs, nas=None, cs=None):
+def set_dependencies(tm, qs, nas=None, cs=None, lms=None):
     """Set global dependencies. Called by main app."""
-    global task_manager, qdrant_service, notes_agent_service, chat_service
+    global task_manager, qdrant_service, notes_agent_service, chat_service, link_manager_service
     task_manager = tm
     qdrant_service = qs
     notes_agent_service = nas
     chat_service = cs
+    link_manager_service = lms
 
 
 @router.get(
@@ -593,4 +596,67 @@ async def ask_question(request: ChatRequest):
         raise
     except Exception as e:
         logger.error(f"Failed to answer question: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.post(
+    "/notes/rebuild-links",
+    response_model=LinkRebuildResponse,
+    tags=["Notes Links"],
+    summary="Rebuild bidirectional links between all notes",
+    status_code=200,
+)
+async def rebuild_notes_links(background_tasks: BackgroundTasks = None):
+    """Scan all notes and rebuild bidirectional semantic links.
+
+    This endpoint triggers the LinkManagerService to:
+    1. Retrieve all notes from the knowledge_notes collection
+    2. For each note, find semantically related notes using vector similarity
+    3. Use LLM to re-rank candidates by topical relevance
+    4. Update each note with max 5 bidirectional links
+    5. Update backlinks for related notes
+
+    **Note**: This operation can take time depending on the number of notes.
+    If `background_tasks` are supported, set `wait_for_completion=false` 
+    to trigger async processing; otherwise the request will wait for completion.
+
+    Returns statistics about the rebuild:
+    - **status**: Completion status ('completed', 'in-progress')
+    - **total_notes**: Number of notes processed
+    - **links_created**: Total bidirectional links created
+    - **errors**: Number of errors encountered
+
+    **Example**:
+    ```
+    POST /api/v1/notes/rebuild-links
+    ```
+
+    Response:
+    ```json
+    {
+        "status": "completed",
+        "total_notes": 25,
+        "links_created": 87,
+        "errors": 0
+    }
+    ```
+    """
+    try:
+        if not link_manager_service:
+            raise HTTPException(status_code=503, detail="Link manager is not initialized")
+
+        # Perform rebuild synchronously (you can optionally add background_tasks processing)
+        result = link_manager_service.rebuild_all_links()
+
+        return LinkRebuildResponse(
+            status=result.get("status", "completed"),
+            total_notes=result.get("total_notes", 0),
+            links_created=result.get("links_created", 0),
+            errors=result.get("errors", 0),
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to rebuild links: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")

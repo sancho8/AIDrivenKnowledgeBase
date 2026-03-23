@@ -14,6 +14,7 @@ from .schemas import (
     NotesListResponse,
     ChatRequest,
     ChatResponse,
+    LinkRebuildResponse,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "NotesListResponse",
     "ChatRequest",
     "ChatResponse",
+    "LinkRebuildResponse",
 ]

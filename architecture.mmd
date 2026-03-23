@@ -26,6 +26,10 @@ flowchart LR
         TP[(data/tasks.json - Tasks execution log)]
     end
 
+    subgraph LinkMgr[Link Manager - Bidirectional Note Relationships]
+        LM[LinkManagerService - Find related notes + update links]
+    end
+
     subgraph ChatPath[Chat / RAG Path]
         CS[ChatService - Retrieve context + compose prompt]
         LLM[Ollama LLM - llama3.2:3b]
@@ -42,10 +46,14 @@ flowchart LR
 
     CH -->|trigger notes generation after chunk storage| A1
     KB -->|agents read stored chunks by task_id| A1
-    A1 --> A2 --> A3 --> A4 --> KN
+    A1 --> A2 --> A3 --> A4
     A1 --> LLM
     A2 --> LLM
     A3 --> LLM
+
+    A4 -->|store note| KN
+    A4 -->|trigger auto-linking for new note| LM
+    LM -->|update related_note_ids| KN
 
     NAPI --> KN
 

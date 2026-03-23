@@ -17,6 +17,7 @@ from app.services import (
     NotesAgentOrchestrator,
     ChatService,
 )
+from app.services.link_manager_service import LinkManagerService
 from app.services.task_manager import TranscriptionTaskManager
 
 # Configure logging
@@ -32,6 +33,7 @@ chunking_service: TextChunkingService = None
 qdrant_service: QdrantService = None
 task_manager: TranscriptionTaskManager = None
 notes_agent_service: NotesAgentOrchestrator = None
+link_manager_service: LinkManagerService = None
 chat_service: ChatService = None
 
 
@@ -70,7 +72,7 @@ def _run_notes_audit(tm: TranscriptionTaskManager) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
-    global youtube_service, chunking_service, qdrant_service, task_manager, notes_agent_service, chat_service
+    global youtube_service, chunking_service, qdrant_service, task_manager, notes_agent_service, link_manager_service, chat_service
 
     # Startup
     logger.info("Starting AI Knowledge Base Pipeline")
@@ -111,11 +113,18 @@ async def lifespan(app: FastAPI):
             tasks_persistence_path=settings.TASKS_PERSISTENCE_PATH,
         )
 
+        logger.info("Initializing Link Manager Service...")
+        link_manager_service = LinkManagerService(
+            qdrant_service=qdrant_service,
+            notes_collection_name=settings.QDRANT_NOTES_COLLECTION_NAME,
+        )
+
         logger.info("Initializing Notes Agent Orchestrator...")
         notes_agent_service = NotesAgentOrchestrator(
             task_manager=task_manager,
             qdrant_service=qdrant_service,
             notes_collection_name=settings.QDRANT_NOTES_COLLECTION_NAME,
+            link_manager_service=link_manager_service,
         )
         task_manager.set_notes_agent_service(notes_agent_service)
 
@@ -123,7 +132,7 @@ async def lifespan(app: FastAPI):
         chat_service = ChatService(notes_orchestrator=notes_agent_service)
 
         # Set API dependencies
-        set_dependencies(task_manager, qdrant_service, notes_agent_service, chat_service)
+        set_dependencies(task_manager, qdrant_service, notes_agent_service, chat_service, link_manager_service)
 
         logger.info("All services initialized successfully")
         logger.info(f"Server starting at {settings.HOST}:{settings.PORT}")

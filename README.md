@@ -248,12 +248,299 @@ GET /api/v1/notes/search?query=productivity+habits&limit=5
   "key_ideas": ["Small repeated actions compound over time", "..."],
   "checklist": ["Start with a two-minute version of the habit", "..."],
   "tags": ["productivity", "mindset", "self-improvement"],
-  "related_note_ids": [],
+  "related_note_ids": ["note_id_2", "note_id_5"],
   "created_at": "2026-03-20T10:00:00"
 }
 ```
 
+### Chat / Q&A (RAG)
+
+**Ask questions and get answers grounded in your knowledge base**:
+```bash
+POST /api/v1/chat
+Content-Type: application/json
+
+{
+  "query": "What are the main principles for building better habits?",
+  "top_k": 5
+}
+```
+
+**Response**:
+```json
+{
+  "query": "What are the main principles for building better habits?",
+  "answer": "Based on the knowledge base, the main principles for building better habits include: 1) Start with small, two-minute versions of the habit to reduce friction, 2) Stack new habits onto existing routines using habit stacking, 3) Focus on the identity shift rather than just the outcome...",
+  "context_notes": [
+    {
+      "note_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+      "note_title": "How to Build Better Habits",
+      "video_name": "Atomic Habits - Building Better Habits Explained",
+      "task_id": "550e8400-e29b-41d4-a716-446655440000",
+      "relevance_score": 0.92,
+      "source": "Atomic Habits - Building Better Habits Explained | note_id: 3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    },
+    {
+      "note_id": "a1b2c3d4-e5f6-4g7h-i8jk-9l0m1n2o3p4q",
+      "note_title": "Habit Formation and Neural Plasticity",
+      "video_name": "The Neuroscience of Habit Formation",
+      "task_id": "550e8400-e29b-41d4-a716-446655440001",
+      "relevance_score": 0.78,
+      "source": "The Neuroscience of Habit Formation | note_id: a1b2c3d4-e5f6-4g7h-i8jk-9l0m1n2o3p4q"
+    }
+  ],
+  "context_count": 2
+}
+```
+
+**How it works**:
+1. Your question is embedded using the same sentence-transformers model as stored notes
+2. Semantic search retrieves the top-K most relevant notes from the knowledge base (minimum relevance score: 0.55)
+3. Retrieved notes are formatted with source attribution and passed to Ollama LLM with a system prompt
+4. The LLM generates an answer grounded in the retrieved context with explicit source citations
+5. Response includes both the answer and metadata about which notes were used as sources
+
+Query parameters:
+- `query` (required): Your question text
+- `top_k` (optional): Number of notes to retrieve (default: 5, max: 20)
+
+## Notes Agent Pipeline
+
+The notes agent system is a sophisticated multi-stage LangChain pipeline that automatically transforms transcribed content into structured, actionable notes. All agents are powered by a local Ollama LLM (`llama3.2:3b`) with intelligent fallbacks.
+
+### Agent Stages
+
+#### 1. **Main Ideas Filter Agent**
+- **Purpose**: Intelligently selects the most important chunks from the transcription
+- **Logic**: 
+  - Scores each chunk based on keyword density, semantic importance, and length
+  - Uses Ollama LLM to rank chunks by relevance (or heuristic scoring if Ollama unavailable)
+  - Selects top-N chunks (configurable via `NOTES_MAIN_CHUNKS_LIMIT`, default: 15)
+- **Output**: Ordered list of high-value chunks
+
+#### 2. **Summary Agent**
+- **Purpose**: Extracts structured content from selected chunks
+- **Generates**:
+  - `summary`: Comprehensive overview of the content (1-3 paragraphs)
+  - `key_ideas`: List of core concepts (max: `NOTES_MAX_KEY_IDEAS`, default: 10)
+  - `checklist`: Actionable items or steps (max: `NOTES_MAX_CHECKLIST_ITEMS`, default: 10)
+- **LLM Prompt**: Instructs Ollama to output valid JSON with these three fields
+- **Parsing**: Robust multi-position JSON extraction with fallback heuristics
+- **Output**: Structured note content (JSON parsed response)
+
+#### 3. **Tagging Agent**
+- **Purpose**: Generates contextual tags for semantic organization
+- **Logic**:
+  - Sends the note summary and key ideas to Ollama LLM
+  - LLM infers relevant tags based on content context (not just frequency)
+  - Limits tag count (configurable via `NOTES_MAX_TAGS`, default: 5)
+  - Finds preliminary related-note candidates from semantic similarity
+- **Fallback**: If Ollama is unavailable, uses keyword extraction from title and key ideas
+- **Output**: Tags + preliminary related note candidate IDs
+
+#### 4. **Store Note Agent**
+- **Purpose**: Persists the final note
+- **Operations**:
+  - Generates unique `note_id` (UUID)
+  - Creates embedding vector from note content
+  - Stores in `knowledge_notes` Qdrant collection as a point
+  - Stores note payload for later link normalization by Link Manager Service
+  - Logs execution with task_id, video name, and note metrics
+- **Payload Structure**:
+  ```json
+  {
+    "note_id": "uuid",
+    "task_id": "uuid",
+    "title": "video_title",
+    "summary": "...",
+    "key_ideas": ["..."],
+    "checklist": ["..."],
+    "tags": ["..."],
+    "related_note_ids": ["note_id_1", "note_id_2"],
+    "created_at": "2026-03-20T10:00:00"
+  }
+  ```
+
+### Pipeline Orchestration
+
+```
+Input: Task ID + Transcription Chunks
+  ↓
+[1] Main Ideas Filter Agent
+  ├─ Score & rank chunks by importance
+  └─ Select top-N chunks
+  ↓
+[2] Summary Agent
+  ├─ Call Ollama with JSON schema prompt
+  ├─ Extract: summary, key_ideas, checklist
+  └─ Parse JSON with fallback heuristics
+  ↓
+[3] Tagging Agent
+  ├─ Call Ollama to infer semantic tags
+  └─ Produce tags + preliminary related candidates
+  ↓
+[4] Store Note Agent
+  ├─ Create vector embedding
+  ├─ Upsert note to Qdrant
+  └─ Log execution metrics
+  ↓
+[5] Link Manager Service
+  ├─ Find semantic candidates from Qdrant vectors
+  ├─ Re-rank candidates with Ollama by topical relatedness
+  ├─ Apply similarity threshold + max 5 links
+  └─ Write bidirectional `related_note_ids`
+  ↓
+Output: NoteRecord (note_id, summary, tags, relationships)
+```
+
+### Error Handling & Fallbacks
+
+**Ollama Unavailable**:
+- Summary Agent → Falls back to rule-based chunking of content
+- Tagging Agent → Uses keyword extraction from title + key ideas
+- Chat service → Still operable with semantic search (no LLM-based answering)
+
+**JSON Parsing Failures**:
+- Attempts extraction from multiple positions in Ollama response
+- Tries plain JSON without markdown fencing
+- Falls back to heuristic field detection (regex patterns)
+- Logs detailed warnings for monitoring
+
+**Link Manager (for related notes)**:
+- Uses vector similarity to build candidate pool
+- Uses Ollama LLM to re-rank candidates by topic fit
+- Applies minimum similarity threshold to reduce noise (default: 0.55)
+- Enforces maximum links per note (default: 5)
+- Falls back to similarity order if LLM output is invalid or unavailable
+
+### Execution Logging
+
+Each agent stage logs structured metrics:
+
+```
+[notes_agent.filter] start task_id=550e8400 video="Atomic Habits" count=42
+[notes_agent.filter] complete task_id=550e8400 video="Atomic Habits" selected=15
+[notes_agent.summary] start task_id=550e8400 video="Atomic Habits"
+[notes_agent.summary] complete task_id=550e8400 video="Atomic Habits" ideas=8 checklist=7
+[notes_agent.tagging] start task_id=550e8400 video="Atomic Habits" note_id=3fa85f64
+[notes_agent.tagging] complete task_id=550e8400 video="Atomic Habits" tags=5 related_notes=3
+[notes_agent.store] complete task_id=550e8400 video="Atomic Habits" note_id=3fa85f64
+```
+
+These logs enable:
+- Per-agent performance monitoring
+- Debugging pipeline failures
+- Tracking which notes were generated from which videos
+- Correlating agent output metrics with quality
+
+### Configuration
+
+Key settings for tuning agent behavior:
+
+| Setting | Default | Purpose |
+|---------|---------|---------|
+| `NOTES_MAIN_CHUNKS_LIMIT` | 15 | Chunks passed to summary agent |
+| `NOTES_MAX_KEY_IDEAS` | 10 | Limit on key ideas per note |
+| `NOTES_MAX_CHECKLIST_ITEMS` | 10 | Limit on checklist items per note |
+| `NOTES_MAX_TAGS` | 5 | Limit on tags per note |
+| `NOTES_RELATED_LIMIT` | 5 | Max related notes to link |
+| `NOTES_RELATED_MIN_SCORE` | 0.55 | Minimum candidate similarity for note linking |
+| `OLLAMA_TAGGING_MODEL` | llama3.2:3b | LLM for agents |
+| `OLLAMA_BASE_URL` | http://localhost:11434 | Ollama endpoint |
+
+## Link Manager Service
+
+The Link Manager Service manages semantic relationships between all notes in the knowledge base. It uses a two-step approach: vector search to retrieve candidate notes, then Ollama LLM re-ranking to keep only topically relevant links.
+
+### Capabilities
+
+1. **Rebuild All Links** (`rebuild_all_links()`)
+  - Scans the entire notes collection
+  - For each note, finds semantically similar candidate notes using embedding search
+  - Uses LLM to select the best topic matches from the candidate pool
+  - Updates bidirectional links (note links to related, and related notes link back)
+  - Applies relevance threshold (0.55 cosine similarity by default)
+  - Limits links per note to 5 (configurable via `NOTES_RELATED_LIMIT`)
+  - Returns statistics: total_notes, links_created, errors
+  - Useful for: bulk operations, rebuilding consistency after manual edits
+
+2. **Find and Link Single Note** (`find_and_link_note(note_id)`)
+  - Finds related notes for a specific note by UUID
+  - Updates the note's `related_note_ids` array
+  - Updates all related notes with backlinks
+  - Returns: status, note_id, links_found, related_note_ids
+  - Useful for: linking newly imported notes, fixing individual note relationships
+
+### Linking Algorithm
+
+```
+For each note:
+  1. Extract summary text
+  2. Encode summary using sentence-transformers
+  3. Query Qdrant for candidate similar notes (higher candidate limit)
+  4. Filter results:
+     - Exclude the note itself
+     - Apply score threshold (>= 0.55)
+  5. Send candidates to Ollama for topical re-ranking
+  6. Keep up to NOTES_RELATED_LIMIT (5) selected note IDs
+  7. Update related_note_ids in the note
+  8. For each related note:
+     - Fetch its current related_note_ids
+     - Add this note to the list (if not already linked)
+     - Upsert back to Qdrant
+  9. If LLM fails, fall back to similarity-order candidates
+```
+
+### Execution Logging
+
+Link Manager logs all operations with structured metrics:
+
+```
+[link_manager] start rebuilding all note links
+[link_manager] found 3 related notes for note_id=abc123 (threshold=0.55, llm_rerank=True)
+[link_manager] updated note_id=abc123 with 3 related notes
+[link_manager] back-linked note_id=def456 -> note_id=abc123
+[link_manager] completed: total_notes=42 links_created=127 errors=0
+```
+
+### Usage Example
+
+```python
+from app.services.link_manager_service import LinkManagerService
+from app.services.qdrant_service import QdrantService
+
+# Initialize
+qdrant = QdrantService(db_path="./data/qdrant")
+link_mgr = LinkManagerService(qdrant, notes_collection_name="knowledge_notes")
+
+# Rebuild all links (after bulk import or when consistency is unclear)
+result = link_mgr.rebuild_all_links()
+print(f"Processed {result['total_notes']} notes, created {result['links_created']} links")
+
+# Link a single newly imported note
+result = link_mgr.find_and_link_note(note_id="550e8400-e29b-41d4-a716-446655440000")
+print(f"Found {result['links_found']} related notes for this note")
+```
+
 ## Example Usage
+
+### curl Examples
+
+```bash
+# Ask a question
+curl -X POST http://localhost:8000/api/v1/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "query": "How do you build better habits?",
+    "top_k": 3
+  }'
+
+# Semantic search over notes
+curl "http://localhost:8000/api/v1/notes/search?query=productivity&limit=5"
+
+# List all notes
+curl http://localhost:8000/api/v1/notes
+```
 
 ### Python Client Example
 
@@ -392,7 +679,9 @@ sudo apt-get install ffmpeg
 
 ## Ollama Setup
 
-Ollama is used by the tagging agent to generate context-aware tags for each note.
+Ollama is used by both:
+- the tagging agent (context-aware note tags)
+- the Link Manager Service (topic-aware re-ranking of related-note candidates)
 
 1. **Install Ollama**: https://ollama.com
 
@@ -413,7 +702,7 @@ curl http://localhost:11434/api/tags
 
 To use a different model, set `OLLAMA_TAGGING_MODEL` in your `.env` file. Any model available via `ollama list` can be used.
 
-> **Fallback behaviour**: if Ollama is unreachable when a note is generated, the tagging agent automatically falls back to rule-based keyword extraction. No data is lost and the note is still stored.
+> **Fallback behaviour**: if Ollama is unreachable, tagging falls back to rule-based keyword extraction and Link Manager falls back to vector-similarity ordering. Notes are still stored and links are still generated.
 
 ## Next Steps
 
