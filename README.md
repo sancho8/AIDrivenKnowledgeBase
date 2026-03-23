@@ -9,7 +9,9 @@ A sophisticated system for transcribing YouTube videos, processing transcripts i
 - 🔍 **Vector Storage**: Semantic-ready storage in Qdrant with sentence-transformers embeddings
 - 🚀 **RESTful API**: FastAPI endpoints for transcription initiation, status tracking, and semantic search
 - 🔄 **Async Processing**: Background task processing for non-blocking transcription pipelines
-- 📊 **Task Management**: Real-time job tracking with progress monitoring
+- 📊 **Task Management**: Real-time job tracking with persistent storage (survives restarts)
+- 🤖 **Notes Agents**: LangChain multi-agent pipeline that auto-generates structured notes (summary, key ideas, checklist, tags) after each transcription
+- 🏷️ **LLM Tagging**: Tags are inferred by a local Ollama model (`llama3.2:3b`) for open-vocabulary coverage, with a heuristic fallback when Ollama is unavailable
 
 ## Architecture
 
@@ -18,8 +20,15 @@ AI Knowledge Base Pipeline
 ├── YouTube Transcription (Whisper)
 ├── Text Chunking (Semantic chunks with timestamps)
 ├── Embedding Generation (Sentence-Transformers)
-└── Vector Storage (Qdrant DB)
-    └── API Access (FastAPI)
+├── Vector Storage (Qdrant DB)
+│   ├── knowledge_base   — transcript chunks
+│   └── knowledge_notes  — generated notes
+├── Notes Agents (LangChain pipeline)
+│   ├── main_ideas_filter_agent  — scores & selects top chunks
+│   ├── summary_agent            — extracts summary, key ideas, checklist
+│   ├── tagging_agent            — calls Ollama LLM for contextual tags
+│   └── store_note_agent         — persists note in Qdrant
+└── API Access (FastAPI)
 ```
 
 ## Prerequisites
@@ -30,6 +39,11 @@ AI Knowledge Base Pipeline
   - **macOS**: `brew install ffmpeg`
   - **Linux**: `sudo apt-get install ffmpeg`
 - Qdrant (can run locally or use the provided Docker setup)
+- **Ollama** (required for LLM-based note tagging)
+  - Download and install from https://ollama.com
+  - Pull the tagging model: `ollama pull llama3.2:3b`
+  - Ollama must be running when the server starts (`ollama serve`)
+  - If Ollama is unavailable the tagging agent falls back to heuristic keyword extraction automatically
 
 ## Installation
 
@@ -81,6 +95,18 @@ cp .env.example .env   # macOS/Linux
 - **CHUNK_SIZE**: Character size of each text chunk (default: 512)
 
 - **EMBEDDING_MODEL**: Sentence-transformers model (default: `all-MiniLM-L6-v2` - lightweight)
+
+- **OLLAMA_BASE_URL**: Ollama server URL (default: `http://localhost:11434`)
+
+- **OLLAMA_TAGGING_MODEL**: Model used for tag generation (default: `llama3.2:3b`)
+
+- **NOTES_MAX_TAGS**: Maximum number of tags per note (default: `5`)
+
+- **NOTES_MAX_KEY_IDEAS**: Maximum key ideas extracted per note (default: `10`)
+
+- **NOTES_MAX_CHECKLIST_ITEMS**: Maximum checklist items per note (default: `10`)
+
+- **NOTES_MAIN_CHUNKS_LIMIT**: Number of top-scored chunks passed to the summary agent (default: `15`)
 
 ## Running Qdrant
 
@@ -190,6 +216,43 @@ GET /api/v1/collection/info
 GET /api/v1/tasks?status=complete&limit=10
 ```
 
+### Notes Agents
+
+**Generate notes for a task** (uses in-memory result, called automatically after transcription):
+```bash
+POST /api/v1/notes/generate/{task_id}
+```
+
+**Generate notes from stored chunks** (for tasks completed in a previous session):
+```bash
+POST /api/v1/notes/generate-from-chunks/{task_id}
+```
+
+**List all notes**:
+```bash
+GET /api/v1/notes
+```
+
+**Semantic search over notes**:
+```bash
+GET /api/v1/notes/search?query=productivity+habits&limit=5
+```
+
+**Example note response**:
+```json
+{
+  "note_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "task_id": "550e8400-e29b-41d4-a716-446655440000",
+  "title": "How to Build Better Habits",
+  "summary": "The video explores the science of habit formation...",
+  "key_ideas": ["Small repeated actions compound over time", "..."],
+  "checklist": ["Start with a two-minute version of the habit", "..."],
+  "tags": ["productivity", "mindset", "self-improvement"],
+  "related_note_ids": [],
+  "created_at": "2026-03-20T10:00:00"
+}
+```
+
 ## Example Usage
 
 ### Python Client Example
@@ -251,7 +314,8 @@ AIDrivenKnowledgeBase/
 │   │   ├── youtube_service.py     # YouTube transcription
 │   │   ├── chunking_service.py    # Text chunking
 │   │   ├── qdrant_service.py      # Vector DB integration
-│   │   ├── task_manager.py        # Task orchestration
+│   │   ├── task_manager.py        # Task orchestration + JSON persistence
+│   │   ├── notes_agent_service.py # LangChain notes pipeline (Ollama tagging)
 │   │   └── __init__.py
 │   ├── models/
 │   │   ├── schemas.py             # Pydantic models
@@ -268,6 +332,7 @@ AIDrivenKnowledgeBase/
 │   ├── transcripts/               # Saved transcripts
 │   ├── temp/                      # Temporary files
 │   └── qdrant/                    # Qdrant local DB
+│   └── tasks.json                 # Persistent task registry
 ├── scripts/                       # Helper scripts
 ├── tests/                         # Unit tests
 ├── .env.example                   # Environment template
@@ -325,10 +390,32 @@ sudo apt-get install ffmpeg
 
 ## Next Steps
 
-### Phase 2: AI Agent Notes Generation
-- Implement AI agents for note generation
-- Auto-tagging system with vector similarity
-- Multi-chunk context understanding
+## Ollama Setup
+
+Ollama is used by the tagging agent to generate context-aware tags for each note.
+
+1. **Install Ollama**: https://ollama.com
+
+2. **Pull the model**:
+```bash
+ollama pull llama3.2:3b
+```
+
+3. **Start the Ollama service** (if not already running as a background service):
+```bash
+ollama serve
+```
+
+4. **Verify it is running**:
+```bash
+curl http://localhost:11434/api/tags
+```
+
+To use a different model, set `OLLAMA_TAGGING_MODEL` in your `.env` file. Any model available via `ollama list` can be used.
+
+> **Fallback behaviour**: if Ollama is unreachable when a note is generated, the tagging agent automatically falls back to rule-based keyword extraction. No data is lost and the note is still stored.
+
+## Next Steps
 
 ### Phase 3: Knowledge Management
 - Database for persistent storage

@@ -15,6 +15,8 @@ from app.models import (
     TranscriptionStatusEnum,
     NoteGenerationResponse,
     NotesListResponse,
+    ChatRequest,
+    ChatResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,14 +28,16 @@ router = APIRouter(prefix="/api/v1")
 task_manager = None
 qdrant_service = None
 notes_agent_service = None
+chat_service = None
 
 
-def set_dependencies(tm, qs, nas=None):
+def set_dependencies(tm, qs, nas=None, cs=None):
     """Set global dependencies. Called by main app."""
-    global task_manager, qdrant_service, notes_agent_service
+    global task_manager, qdrant_service, notes_agent_service, chat_service
     task_manager = tm
     qdrant_service = qs
     notes_agent_service = nas
+    chat_service = cs
 
 
 @router.get(
@@ -562,4 +566,31 @@ async def search_generated_notes(
         raise
     except Exception as e:
         logger.error(f"Failed to search notes: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+@router.post(
+    "/chat",
+    response_model=ChatResponse,
+    tags=["Chat"],
+    summary="Ask a question about your knowledge base notes",
+)
+async def ask_question(request: ChatRequest):
+    """Ask a question and get an answer based on your stored notes using RAG with LLM.
+
+    The system will:
+    1. Search your notes for relevant context
+    2. Pass the context to a local LLM
+    3. Generate an answer grounded in your knowledge base
+    """
+    try:
+        if not chat_service:
+            raise HTTPException(status_code=503, detail="Chat service is not initialized")
+
+        result = chat_service.answer_question(query=request.query, top_k=request.top_k)
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to answer question: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")

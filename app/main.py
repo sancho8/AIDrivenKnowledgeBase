@@ -15,6 +15,7 @@ from app.services import (
     TextChunkingService,
     QdrantService,
     NotesAgentOrchestrator,
+    ChatService,
 )
 from app.services.task_manager import TranscriptionTaskManager
 
@@ -31,6 +32,7 @@ chunking_service: TextChunkingService = None
 qdrant_service: QdrantService = None
 task_manager: TranscriptionTaskManager = None
 notes_agent_service: NotesAgentOrchestrator = None
+chat_service: ChatService = None
 
 
 def _run_notes_audit(tm: TranscriptionTaskManager) -> None:
@@ -68,7 +70,7 @@ def _run_notes_audit(tm: TranscriptionTaskManager) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
-    global youtube_service, chunking_service, qdrant_service, task_manager, notes_agent_service
+    global youtube_service, chunking_service, qdrant_service, task_manager, notes_agent_service, chat_service
 
     # Startup
     logger.info("Starting AI Knowledge Base Pipeline")
@@ -117,8 +119,11 @@ async def lifespan(app: FastAPI):
         )
         task_manager.set_notes_agent_service(notes_agent_service)
 
+        logger.info("Initializing Chat Service...")
+        chat_service = ChatService(notes_orchestrator=notes_agent_service)
+
         # Set API dependencies
-        set_dependencies(task_manager, qdrant_service, notes_agent_service)
+        set_dependencies(task_manager, qdrant_service, notes_agent_service, chat_service)
 
         logger.info("All services initialized successfully")
         logger.info(f"Server starting at {settings.HOST}:{settings.PORT}")

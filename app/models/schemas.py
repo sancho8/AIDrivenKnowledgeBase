@@ -119,3 +119,36 @@ class NotesListResponse(BaseModel):
 
     count: int
     notes: List[NoteRecord] = Field(default_factory=list)
+
+
+class ChatRequest(BaseModel):
+    """Request to ask a question about the knowledge base."""
+
+    query: str = Field(..., description="Question to ask the model based on notes")
+    top_k: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Number of top relevant notes to include as context",
+    )
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "query": "What are the key principles of habit formation?",
+                "top_k": 5,
+            }
+        }
+
+
+class ChatResponse(BaseModel):
+    """Response from the chat endpoint."""
+
+    query: str = Field(..., description="The user's question")
+    answer: str = Field(..., description="Model's answer based on notes context")
+    context_notes: List[NoteRecord] = Field(
+        default_factory=list,
+        description="Relevant notes used to generate the answer",
+    )
+    context_count: int = Field(..., description="Number of notes used as context")
+    created_at: datetime = Field(default_factory=datetime.utcnow)

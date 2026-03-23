@@ -44,7 +44,12 @@ class Settings(BaseSettings):
     NOTES_MAX_CHECKLIST_ITEMS: int = 10
     NOTES_MAX_TAGS: int = 5
     NOTES_RELATED_LIMIT: int = 5
+    NOTES_RELATED_MIN_SCORE: float = 0.55  # minimum cosine similarity to qualify as a related note
     NOTES_MAIN_CHUNKS_LIMIT: int = 15
+
+    # Ollama Configuration (used by notes agents)
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    OLLAMA_TAGGING_MODEL: str = "llama3.2:3b"
 
     # File Storage
     UPLOAD_DIR: str = "./data/uploads"

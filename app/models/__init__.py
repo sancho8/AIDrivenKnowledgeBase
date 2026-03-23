@@ -12,6 +12,8 @@ from .schemas import (
     NoteRecord,
     NoteGenerationResponse,
     NotesListResponse,
+    ChatRequest,
+    ChatResponse,
 )
 
 __all__ = [
@@ -26,4 +28,6 @@ __all__ = [
     "NoteRecord",
     "NoteGenerationResponse",
     "NotesListResponse",
+    "ChatRequest",
+    "ChatResponse",
 ]
